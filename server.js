@@ -4,6 +4,11 @@ import nodemailer from "nodemailer";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildAirTravelHealth, parseFlightAwareDailyTotals } from "./server/airTravelHealth.js";
+import {
+  isTrackedAircraftPosition,
+  matchingRegistrationAircraft,
+  shouldUseTrackedPosition,
+} from "./server/aircraftTracking.js";
 import { summarizeAirportOperations } from "./server/airportOperations.js";
 import { parseFlightAwareHistory, summarizeFlightHistory } from "./server/flightStatistics.js";
 import { createNotificationState, evaluateFlightNotificationPolicy } from "./server/notificationPolicy.js";
@@ -19,6 +24,7 @@ fs.rmSync(healthFailureTestPath, { force: true });
 const flightAwareBaseUrl = "https://aeroapi.flightaware.com/aeroapi";
 const airplanesLiveBaseUrl = "https://api.airplanes.live/v2";
 const adsbLolBaseUrl = "https://api.adsb.lol/v2";
+const adsbFiBaseUrl = "https://opendata.adsb.fi/api";
 const faaNasBaseUrl = "https://nasstatus.faa.gov/api";
 const flightAwareMiseryBaseUrl = "https://www.flightaware.com/ajax/ignoreall/miserymap";
 const flightAwareCancellationUrl = "https://www.flightaware.com/live/cancelled";
@@ -322,27 +328,28 @@ async function enrichAdsbPosition(mappedFlight, requestedIdent) {
   if (mappedFlight.status === "Arrived" || mappedFlight.status === "Cancelled") {
     return mappedFlight;
   }
-
-  const identifiers = callsignCandidates(mappedFlight, requestedIdent);
-  if (identifiers.length === 0) {
+  if (isTrackedAircraftPosition(mappedFlight.aircraftPosition)) {
     return mappedFlight;
   }
 
-  const directCallsignMatch = await findAdsbPositionByCallsigns(identifiers, mappedFlight).catch(() => null);
+  const identifiers = callsignCandidates(mappedFlight, requestedIdent);
+  const tailNumber = usefulOptionalValue(mappedFlight.tailNumber ?? mappedFlight.aircraftPosition?.tailNumber);
+  if (identifiers.length === 0 && !tailNumber) {
+    return mappedFlight;
+  }
+
+  const directCallsignMatch = identifiers.length > 0
+    ? await findAdsbPositionByCallsigns(identifiers, mappedFlight).catch(() => null)
+    : null;
   if (directCallsignMatch) {
-    const source = directCallsignMatch.source;
-    const dataSource = mappedFlight.dataSource.includes(source)
-      ? mappedFlight.dataSource
-      : `${mappedFlight.dataSource} + ${source}`;
-    return {
-      ...mappedFlight,
-      aircraftPosition: directCallsignMatch,
-      altitudeFt: directCallsignMatch.altitudeFt ?? mappedFlight.altitudeFt,
-      groundSpeedMph: directCallsignMatch.groundSpeedMph ?? mappedFlight.groundSpeedMph,
-      tailNumber: mappedFlight.tailNumber ?? directCallsignMatch.tailNumber,
-      lastUpdated: new Date().toISOString(),
-      dataSource,
-    };
+    return applyTrackedAircraftPosition(mappedFlight, directCallsignMatch);
+  }
+
+  const directRegistrationMatch = tailNumber
+    ? await findAdsbPositionByRegistration(tailNumber, mappedFlight).catch(() => null)
+    : null;
+  if (directRegistrationMatch) {
+    return applyTrackedAircraftPosition(mappedFlight, directRegistrationMatch);
   }
 
   const searchPoints = routeSearchPoints(mappedFlight.origin, mappedFlight.destination);
@@ -356,6 +363,10 @@ async function enrichAdsbPosition(mappedFlight, requestedIdent) {
     return mappedFlight;
   }
 
+  return applyTrackedAircraftPosition(mappedFlight, match);
+}
+
+function applyTrackedAircraftPosition(mappedFlight, match) {
   const source = match.source;
   const dataSource = mappedFlight.dataSource.includes(source)
     ? mappedFlight.dataSource
@@ -492,7 +503,8 @@ async function fetchAdsbPoint(lat, lon, radiusNm) {
 
   const aircraft = [];
   for (const provider of adsbProviders()) {
-    const url = `${provider.baseUrl}/point/${lat.toFixed(5)}/${lon.toFixed(5)}/${radiusNm.toFixed(2)}`;
+    const url = provider.pointUrl?.(lat, lon, radiusNm);
+    if (!url) continue;
     try {
       const response = await fetch(url, { headers: provider.headers });
       if (!response.ok) continue;
@@ -520,15 +532,47 @@ async function fetchAdsbCallsign(callsign) {
 
   const aircraft = [];
   for (const provider of adsbProviders()) {
-    const url = `${provider.baseUrl}/callsign/${encodeURIComponent(normalized)}`;
+    const url = provider.callsignUrl?.(normalized);
+    if (!url) continue;
     try {
       const response = await fetch(url, { headers: provider.headers });
       if (!response.ok) continue;
       const payload = await response.json();
       const providerAircraft = Array.isArray(payload.ac) ? payload.ac : [];
       aircraft.push(...providerAircraft.map((item) => ({ ...item, _triptrackerAdsbSource: provider.name })));
+      if (providerAircraft.length > 0) break;
     } catch {
       // Keep the provider chain best-effort; callsign endpoints are public and can throttle.
+    }
+  }
+  adsbPointCache.set(key, { fetchedAt: now, aircraft });
+  pruneAdsbCache(now);
+  return aircraft;
+}
+
+async function fetchAdsbRegistration(registration) {
+  const normalized = compactIdent(registration);
+  if (!normalized) return [];
+  const key = `registration:${normalized}`;
+  const cached = adsbPointCache.get(key);
+  const now = Date.now();
+  if (cached && now - cached.fetchedAt < adsbCacheMs) {
+    return cached.aircraft;
+  }
+
+  const aircraft = [];
+  for (const provider of adsbProviders()) {
+    const url = provider.registrationUrl?.(normalized);
+    if (!url) continue;
+    try {
+      const response = await fetch(url, { headers: provider.headers });
+      if (!response.ok) continue;
+      const payload = await response.json();
+      const providerAircraft = Array.isArray(payload.ac) ? payload.ac : [];
+      aircraft.push(...providerAircraft.map((item) => ({ ...item, _triptrackerAdsbSource: provider.name })));
+      if (providerAircraft.length > 0) break;
+    } catch {
+      // Registration lookups are best-effort and continue through the provider chain.
     }
   }
   adsbPointCache.set(key, { fetchedAt: now, aircraft });
@@ -540,13 +584,23 @@ function adsbProviders() {
   return [
     {
       name: "Airplanes.live ADS-B",
-      baseUrl: airplanesLiveBaseUrl,
       headers: airplanesLiveHeaders(),
+      pointUrl: (lat, lon, radiusNm) => `${airplanesLiveBaseUrl}/point/${lat.toFixed(5)}/${lon.toFixed(5)}/${radiusNm.toFixed(2)}`,
+      callsignUrl: (callsign) => `${airplanesLiveBaseUrl}/callsign/${encodeURIComponent(callsign)}`,
+      registrationUrl: (registration) => `${airplanesLiveBaseUrl}/reg/${encodeURIComponent(registration)}`,
     },
     {
       name: "ADSB.lol ADS-B",
-      baseUrl: adsbLolBaseUrl,
       headers: browserHeaders(),
+      pointUrl: (lat, lon, radiusNm) => `${adsbLolBaseUrl}/point/${lat.toFixed(5)}/${lon.toFixed(5)}/${radiusNm.toFixed(2)}`,
+      callsignUrl: (callsign) => `${adsbLolBaseUrl}/callsign/${encodeURIComponent(callsign)}`,
+      registrationUrl: (registration) => `${adsbLolBaseUrl}/reg/${encodeURIComponent(registration)}`,
+    },
+    {
+      name: "ADSB.fi ADS-B",
+      headers: browserHeaders(),
+      callsignUrl: (callsign) => `${adsbFiBaseUrl}/v2/callsign/${encodeURIComponent(callsign)}`,
+      registrationUrl: (registration) => `${adsbFiBaseUrl}/v2/registration/${encodeURIComponent(registration)}`,
     },
   ];
 }
@@ -612,6 +666,28 @@ function bestAdsbMatch(aircraft, identifiers, flight) {
   return position;
 }
 
+function bestAdsbRegistrationMatch(aircraft, tailNumber, flight) {
+  if (!hasAirportCoordinates(flight?.origin) || !hasAirportCoordinates(flight?.destination)) return null;
+  let best = null;
+  for (const item of matchingRegistrationAircraft(aircraft, tailNumber)) {
+    const position = aircraftPositionFromAdsbItem(
+      item,
+      item._triptrackerAdsbSource,
+      flight.origin,
+      flight.destination,
+    );
+    if (!position || !Number.isFinite(position.crossTrackMiles) || position.crossTrackMiles > 250) continue;
+    if (Number.isFinite(position.seenPositionSeconds) && position.seenPositionSeconds > 300) continue;
+    const score = position.crossTrackMiles + Math.max(0, Number(position.seenPositionSeconds ?? 0)) / 4;
+    if (!best || score < best.score) {
+      best = { ...position, tailNumber: position.tailNumber ?? tailNumber, score };
+    }
+  }
+  if (!best) return null;
+  const { score, ...position } = best;
+  return position;
+}
+
 function aircraftPositionFromAdsbItem(item, source, origin, destination) {
   const lat = Number(item.lat);
   const lon = Number(item.lon);
@@ -635,11 +711,17 @@ function aircraftPositionFromAdsbItem(item, source, origin, destination) {
 }
 
 async function findAdsbPositionByCallsigns(identifiers, flight) {
-  const aircraftLists = await Promise.all(
-    identifiers.map((identifier) => fetchAdsbCallsign(identifier).catch(() => [])),
-  );
-  const aircraft = dedupeAircraft(aircraftLists.flat());
-  return bestAdsbMatch(aircraft, identifiers, flight);
+  for (const identifier of identifiers) {
+    const aircraft = dedupeAircraft(await fetchAdsbCallsign(identifier).catch(() => []));
+    const match = bestAdsbMatch(aircraft, [identifier], flight);
+    if (match) return match;
+  }
+  return null;
+}
+
+async function findAdsbPositionByRegistration(tailNumber, flight) {
+  const aircraft = dedupeAircraft(await fetchAdsbRegistration(tailNumber).catch(() => []));
+  return bestAdsbRegistrationMatch(aircraft, tailNumber, flight);
 }
 
 function cleanAdsbCallsign(aircraft) {
@@ -2260,7 +2342,7 @@ async function lookupFlightAwarePublic(ident, airline, flightNumber, date) {
 }
 
 async function enrichFlightAwarePublicMetadata(mappedFlight, ident) {
-  if (mappedFlight.inboundFrom && mappedFlight.tailNumber) {
+  if (mappedFlight.inboundFrom && mappedFlight.tailNumber && isTrackedAircraftPosition(mappedFlight.aircraftPosition)) {
     return mappedFlight;
   }
 
@@ -2269,30 +2351,42 @@ async function enrichFlightAwarePublicMetadata(mappedFlight, ident) {
     return mappedFlight;
   }
 
-  const tailNumber = mappedFlight.tailNumber ?? usefulOptionalValue(publicFlight.aircraft?.tail);
+  const matchingDate = publicFlightMatchesMappedDate(publicFlight, mappedFlight);
+  const publicTrack = matchingDate ? publicFlightTrack(publicFlight) : [];
+  const publicPosition = publicTrackPositionWithTelemetry(publicTrack);
+  const usePublicPosition = shouldUseTrackedPosition(mappedFlight.aircraftPosition, publicPosition);
+  const tailNumber = mappedFlight.tailNumber ?? usefulOptionalValue(publicFlight.aircraft?.tail) ?? usefulOptionalValue(publicPosition?.tailNumber);
+  const positionEnrichedFlight = usePublicPosition
+    ? {
+        ...mappedFlight,
+        tailNumber,
+        aircraftPosition: publicPosition,
+        track: publicTrack,
+        altitudeFt: publicPosition.altitudeFt ?? mappedFlight.altitudeFt,
+        groundSpeedMph: publicPosition.groundSpeedMph ?? mappedFlight.groundSpeedMph,
+        lastUpdated: new Date().toISOString(),
+        dataSource: mappedFlight.dataSource.includes(publicPosition.source)
+          ? mappedFlight.dataSource
+          : `${mappedFlight.dataSource} + ${publicPosition.source}`,
+      }
+    : {
+        ...mappedFlight,
+        tailNumber,
+      };
   const inboundLink = publicFlight.inboundFlight?.linkUrl;
   if (!inboundLink || mappedFlight.inboundFrom) {
-    return {
-      ...mappedFlight,
-      tailNumber,
-    };
+    return positionEnrichedFlight;
   }
 
   const inboundFlight = await fetchFlightAwarePublicFlight(new URL(inboundLink, "https://www.flightaware.com").toString()).catch(() => null);
   const inboundDestinationCode = publicAirportCode(inboundFlight?.destination);
   if (!inboundFlight || inboundDestinationCode !== mappedFlight.origin.code) {
-    return {
-      ...mappedFlight,
-      tailNumber,
-    };
+    return positionEnrichedFlight;
   }
 
   const inboundFrom = airportFromPublicFlightAware(inboundFlight.origin);
   if (!inboundFrom) {
-    return {
-      ...mappedFlight,
-      tailNumber,
-    };
+    return positionEnrichedFlight;
   }
   const inboundFlightNumber = flightNumberFromPublicIdent(inboundFlight.displayIdent ?? inboundFlight.ident);
   const outboundIdentifiers = callsignCandidates(mappedFlight, ident);
@@ -2319,11 +2413,11 @@ async function enrichFlightAwarePublicMetadata(mappedFlight, ident) {
     await findAdsbTailForInboundFlight(inboundFrom, mappedFlight.origin, inboundFlightNumber, inboundFlight.displayIdent ?? inboundFlight.ident).catch(() => undefined);
 
   return {
-    ...mappedFlight,
+    ...positionEnrichedFlight,
     tailNumber: inboundTailNumber,
-    aircraftPosition: mappedFlight.aircraftPosition ?? directInboundPosition ?? surfaceTurnaroundPosition ?? undefined,
-    altitudeFt: mappedFlight.altitudeFt || directInboundPosition?.altitudeFt || surfaceTurnaroundPosition?.altitudeFt || 0,
-    groundSpeedMph: mappedFlight.groundSpeedMph || directInboundPosition?.groundSpeedMph || surfaceTurnaroundPosition?.groundSpeedMph || 0,
+    aircraftPosition: positionEnrichedFlight.aircraftPosition ?? directInboundPosition ?? surfaceTurnaroundPosition ?? undefined,
+    altitudeFt: positionEnrichedFlight.altitudeFt || directInboundPosition?.altitudeFt || surfaceTurnaroundPosition?.altitudeFt || 0,
+    groundSpeedMph: positionEnrichedFlight.groundSpeedMph || directInboundPosition?.groundSpeedMph || surfaceTurnaroundPosition?.groundSpeedMph || 0,
     inboundFrom,
     inboundFlightNumber,
     inboundStatus: inboundStatusFromPublicFlight(inboundFlight),
@@ -2511,6 +2605,18 @@ function publicFlightMatches(publicFlight, mappedFlight, ident) {
   return publicIdent === requestedIdent &&
     publicOrigin === mappedFlight.origin.code &&
     publicDestination === mappedFlight.destination.code;
+}
+
+function publicFlightMatchesMappedDate(publicFlight, mappedFlight) {
+  const departureTimes = publicTimeValue(publicFlight.takeoffTimes)
+    ? publicFlight.takeoffTimes
+    : publicFlight.gateDepartureTimes;
+  const departureEpoch = publicTimeValue(departureTimes);
+  return Boolean(
+    departureEpoch &&
+    mappedFlight.date &&
+    publicFlightMatchesDepartureDate(departureEpoch, mappedFlight.date, mappedFlight.origin?.timeZone),
+  );
 }
 
 function publicAirportCode(airport) {
